@@ -4,7 +4,7 @@ Extract ride request details and appearance/disappearance timestamps from Trip P
 
 ## What It Extracts
 
-For every unique ride card seen in a video (whether it stays for minutes or flashes for a second):
+For every unique ride card seen in a video (whether in **Light Mode** or **Dark Mode**, and whether it stays for minutes or flashes for a second):
 - **Phone Clock & Wall-Clock Timing:** `Clock First Seen` / `Clock Last Seen` (`HH:MM` read from status bar) + `Est. Time Appeared` / `Est. Time Disappeared` (`HH:MM:SS` auto-calibrated whenever a minute rolls over)
 - **Video Timeline & Duration:** `Video Appeared`, `Video Disappeared`, `Visible Duration (s)`, and `Visibility Window` (`Already at Start`, `Complete Window`, `Still at End`)
 - **Fare & Badges:** `Fare (Rs.)`, `Surge (3 Bolts)` (purple 3-lightning badge), `New Badge Seen` (orange pill)

@@ -85,6 +85,7 @@ with st.sidebar:
     st.divider()
     st.markdown(
         "**Tips:**\n"
+        "- Supports both **Light Mode** and **Dark Mode** recordings automatically.\n"
         "- Works with single or multiple videos in one batch.\n"
         "- Handles trips that stay for minutes or flash for ~1 second.\n"
         "- Skips skeleton loading animations and empty screens automatically."

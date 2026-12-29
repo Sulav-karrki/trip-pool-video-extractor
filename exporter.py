@@ -54,10 +54,10 @@ def results_to_dataframe(
             p = tr.parsed
             dur_s = round(max(0.0, tr.last_seen_sec - tr.first_seen_sec), 2)
             # If a single-sample trip lasted 1 step (0.0s difference), mark min step or 0.2s? Keep exact diff, plus note 0.0 -> <0.2s
-            wall_first = _wall_clock_str(
+            wall_first = tr.est_wall_first or _wall_clock_str(
                 res.clock_start_calibrated, tr.first_seen_sec, tr.clock_first
             )
-            wall_last = _wall_clock_str(
+            wall_last = tr.est_wall_last or _wall_clock_str(
                 res.clock_start_calibrated, tr.last_seen_sec, tr.clock_last
             )
 

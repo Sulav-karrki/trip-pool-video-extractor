@@ -20,7 +20,7 @@ build/
 *credentials*.json
 *secret*
 
-# Large local media / video files
+# Large local media / video files & user-extracted batch spreadsheets
 *.mp4
 *.mov
 *.mkv
@@ -28,6 +28,8 @@ build/
 *.webm
 *.m4v
 *.zip
+extracted_trips_*.xlsx
+extracted_trips_*.csv
 
 # OS & Editor junk
 .DS_Store

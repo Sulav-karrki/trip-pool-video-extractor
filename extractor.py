@@ -36,6 +36,7 @@ class CardDetection:
     sig: np.ndarray  # normalized grayscale thumbnail of inner card
     body_sig: np.ndarray  # lower-half / route+fare focused sig (ignores badges)
     crop_bgr: np.ndarray  # full card crop including top badge strip
+    is_light: bool = False
 
 
 @dataclass
@@ -68,6 +69,8 @@ class TrackedTrip:
     settled_score: float
     parsed: ParsedCard
     crop_bgr: np.ndarray
+    est_wall_first: str = ""
+    est_wall_last: str = ""
     seen_at_video_start: bool = False
     seen_at_video_end: bool = False
     had_new_badge: bool = False
@@ -84,19 +87,30 @@ class TrackedTrip:
 # ---------------------------------------------------------------------------
 
 
-def is_trip_pool_screen(frame: np.ndarray) -> bool:
-    """Quick structural sanity check (avoid false triggers if screen blanks)."""
+def detect_is_light_theme(frame: np.ndarray) -> bool:
+    """Detect whether the screen recording uses Light Mode (white bg) or Dark Mode (black bg)."""
     h, w = frame.shape[:2]
-    # Bottom nav bar is dark, top status bar exists; body mostly dark (<60)
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    left_m = gray[int(h * 0.18) : int(h * 0.88), : max(2, int(w * 0.03))]
+    right_m = gray[int(h * 0.18) : int(h * 0.88), min(w - 2, int(w * 0.97)) :]
+    margins = np.concatenate([left_m.ravel(), right_m.ravel()])
+    return float(np.median(margins)) > 128.0
+
+
+def is_trip_pool_screen(frame: np.ndarray) -> bool:
+    """Quick structural sanity check supporting both Dark Mode and Light Mode."""
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    bg_dark_ratio = float(np.mean(gray < 60))
-    return bg_dark_ratio > 0.65
+    is_light = detect_is_light_theme(gray)
+    if is_light:
+        return float(np.mean(gray > 195)) > 0.55
+    return float(np.mean(gray < 60)) > 0.55
 
 
 def detect_cards_in_frame(frame: np.ndarray) -> list[CardDetection]:
     """
     Detect non-skeleton ride cards in the Trip Pool body area.
-    Uses resolution-independent ratios so any phone recording resolution works.
+    Supports both Dark Mode (dark cards on black) and Light Mode (light-gray cards on white),
+    using resolution-independent ratios so any phone recording resolution works.
     """
     h, w = frame.shape[:2]
     y_top = int(h * 0.19)
@@ -104,10 +118,14 @@ def detect_cards_in_frame(frame: np.ndarray) -> list[CardDetection]:
     if y_bot <= y_top:
         return []
 
-    gray = cv2.cvtColor(frame[y_top:y_bot, :], cv2.COLOR_BGR2GRAY)
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    is_light = detect_is_light_theme(gray)
+    # Normalize polarity so background is ~0, card fill is ~12-40, text is ~95-255
+    norm = (255 - gray) if is_light else gray
+
     x1, x2 = int(w * 0.08), int(w * 0.92)
-    # Cards are dark-gray (~24-45) on pure-black (~0-10) background
-    row_fill = np.mean(gray[:, x1:x2] > 17, axis=1)
+    card_thresh = 8 if is_light else 17
+    row_fill = np.mean(norm[y_top:y_bot, x1:x2] > card_thresh, axis=1)
     in_card = row_fill > 0.72
 
     segs: list[tuple[int, int]] = []
@@ -125,23 +143,22 @@ def detect_cards_in_frame(frame: np.ndarray) -> list[CardDetection]:
 
     cards: list[CardDetection] = []
     for cy1, cy2 in segs:
-        card_inner = frame[cy1:cy2, :]
-        cgray = cv2.cvtColor(card_inner, cv2.COLOR_BGR2GRAY)
-        # Skeleton cards have zero bright text pixels (> 120)
-        white_frac = float(np.mean(cgray > 120))
-        if white_frac < 0.010:
+        cnorm = norm[cy1:cy2, :]
+        # Skeleton cards have zero high-contrast text pixels (> 95 in normalized polarity)
+        text_frac = float(np.mean(cnorm > 95))
+        if text_frac < 0.010:
             continue
 
         # Ensure it's not a partially cut off bottom sliver without route text
         ch = cy2 - cy1
-        lower_half = cgray[int(ch * 0.45):, :]
-        if lower_half.size == 0 or float(np.mean(lower_half > 120)) < 0.005:
+        lower_half = cnorm[int(ch * 0.45) :, :]
+        if lower_half.size == 0 or float(np.mean(lower_half > 95)) < 0.005:
             continue
 
-        # Detect orange "New" pill and purple lightning pill on top border
-        by1 = max(0, cy1 - int(h * 0.018))
+        # Detect orange "New" pill and purple lightning pill on top border (in original BGR HSV)
+        by1 = max(0, cy1 - int(h * 0.015))
         by2 = min(h, cy1 + int(h * 0.009))
-        badge_roi = frame[by1:by2, int(w * 0.04):int(w * 0.38)]
+        badge_roi = frame[by1:by2, int(w * 0.04) : int(w * 0.38)]
         is_new = False
         is_surge = False
         if badge_roi.size > 0:
@@ -166,17 +183,17 @@ def detect_cards_in_frame(frame: np.ndarray) -> list[CardDetection]:
             is_new = orange_px > min_badge_px
             is_surge = purple_px > min_badge_px
 
-        # Full inner visual signature
+        # Full inner visual signature (normalized polarity)
         iy1 = int(ch * 0.10)
         iy2 = int(ch * 0.94)
         ix1 = int(w * 0.05)
         ix2 = int(w * 0.95)
-        inner_gray = cgray[iy1:iy2, ix1:ix2]
-        sig = cv2.resize(inner_gray, (128, 44), interpolation=cv2.INTER_AREA)
+        inner_norm = cnorm[iy1:iy2, ix1:ix2]
+        sig = cv2.resize(inner_norm, (128, 44), interpolation=cv2.INTER_AREA)
 
-        # Body signature (fare + pickup/dropoff, ignoring minor top badges)
-        body_gray = cgray[int(ch * 0.14):int(ch * 0.94), int(w * 0.05):int(w * 0.85)]
-        body_sig = cv2.resize(body_gray, (128, 44), interpolation=cv2.INTER_AREA)
+        # Body signature (fare + pickup/dropoff, ignoring top badges & far-right avatar)
+        body_norm = cnorm[int(ch * 0.14) : int(ch * 0.94), int(w * 0.05) : int(w * 0.85)]
+        body_sig = cv2.resize(body_norm, (128, 44), interpolation=cv2.INTER_AREA)
 
         crop_top = max(0, cy1 - int(h * 0.025))
         crop_bot = min(h, cy2 + int(h * 0.005))
@@ -192,6 +209,7 @@ def detect_cards_in_frame(frame: np.ndarray) -> list[CardDetection]:
                 sig=sig,
                 body_sig=body_sig,
                 crop_bgr=crop_bgr,
+                is_light=is_light,
             )
         )
     return cards
@@ -262,7 +280,10 @@ def is_winocr_available() -> bool:
         return False
 
 
-def run_winocr_batch(crops_bgr: list[np.ndarray]) -> list[list[str]]:
+def run_winocr_batch(
+    crops_bgr: list[np.ndarray],
+    is_light_flags: Optional[list[bool]] = None,
+) -> list[list[str]]:
     """Run Windows native OCR on a batch of card crops in a single PowerShell call."""
     if not crops_bgr or os.name != "nt":
         return [[] for _ in crops_bgr]
@@ -284,14 +305,25 @@ def run_winocr_batch(crops_bgr: list[np.ndarray]) -> list[list[str]]:
                 else crop
             )
             g = cv2.cvtColor(up, cv2.COLOR_BGR2GRAY)
-            # Contrast-stretch card text and invert to crisp dark-on-white
-            st = np.clip((g.astype(np.float32) - 34.0) * (255.0 / 115.0), 0, 255).astype(
-                np.uint8
+            is_light = (
+                is_light_flags[i]
+                if is_light_flags is not None and i < len(is_light_flags)
+                else float(np.median(g)) > 128.0
             )
-            inv = 255 - st
-            inv = cv2.copyMakeBorder(inv, 24, 24, 24, 24, cv2.BORDER_CONSTANT, value=255)
+            if is_light:
+                # Light mode: black text on ~236 gray card -> stretch [85..230] -> [0..255]
+                proc = np.clip((g.astype(np.float32) - 85.0) * (255.0 / 145.0), 0, 255).astype(
+                    np.uint8
+                )
+            else:
+                # Dark mode: light text on ~28 dark card -> stretch [34..149] & invert
+                st = np.clip((g.astype(np.float32) - 34.0) * (255.0 / 115.0), 0, 255).astype(
+                    np.uint8
+                )
+                proc = 255 - st
+            proc = cv2.copyMakeBorder(proc, 24, 24, 24, 24, cv2.BORDER_CONSTANT, value=255)
             p = os.path.join(tmpdir, f"card_{i:04d}.png")
-            cv2.imwrite(p, inv)
+            cv2.imwrite(p, proc)
             img_paths.append(p)
             path_to_idx[os.path.abspath(p)] = i
 
@@ -546,16 +578,15 @@ def parse_card_ocr(
                 parsed.fare_rs = int(m.group(1))
                 break
 
-    # 2. Rating & Passenger Trips in right half of header
-    # Sort header items on right side (cx > 40% crop_w) top-to-bottom
+    # 2. Rating & Passenger Trips in right half of header (excluding avatar at x >= 0.87*w)
     right_header = sorted(
-        [it for it in header_items if it["cx"] > crop_w * 0.38],
+        [it for it in header_items if crop_w * 0.38 < it["cx"] < crop_w * 0.87],
         key=lambda d: d["cy"],
     )
     for it in right_header:
         t = it["text"]
         # Ignore pure badge noise
-        if t.lower() in ("new",):
+        if re.fullmatch(r"new[!|1il]?", t.strip().lower()):
             continue
         # Rating line check: contains star or X.XX decimal or 'few trips'
         t_fix = re.sub(r"(?<=\d\.)[oO]{2}", "00", t)
@@ -618,19 +649,23 @@ def parse_card_ocr(
                 break
 
     # 3. Route lines: group route_items by line (y proximity)
-    grouped_lines: list[str] = []
+    grouped_lines: list[tuple[float, float, str]] = []  # (cy, avg_box_h, text)
     current_group: list[dict] = []
-    line_tol = max(8.0, crop_h * 0.06)
+    line_tol = max(8.0, crop_w * 0.022)
     for it in sorted(route_items, key=lambda d: (d["cy"], d["minx"])):
         if not current_group or abs(it["cy"] - current_group[-1]["cy"]) <= line_tol:
             current_group.append(it)
         else:
             current_group.sort(key=lambda d: d["minx"])
-            grouped_lines.append(" ".join(x["text"] for x in current_group))
+            avg_cy = sum(x["cy"] for x in current_group) / len(current_group)
+            avg_h = sum(max(1.0, x["maxy"] - x["miny"]) for x in current_group) / len(current_group)
+            grouped_lines.append((avg_cy, avg_h, " ".join(x["text"] for x in current_group)))
             current_group = [it]
     if current_group:
         current_group.sort(key=lambda d: d["minx"])
-        grouped_lines.append(" ".join(x["text"] for x in current_group))
+        avg_cy = sum(x["cy"] for x in current_group) / len(current_group)
+        avg_h = sum(max(1.0, x["maxy"] - x["miny"]) for x in current_group) / len(current_group)
+        grouped_lines.append((avg_cy, avg_h, " ".join(x["text"] for x in current_group)))
 
     # Identify segments starting with "<dist>km · <dur> min ..."
     route_entries: list[tuple[Optional[float], Optional[int], str]] = []
@@ -638,28 +673,61 @@ def parse_card_ocr(
         r"^\s*(\d+(?:\.\d+)?)\s*km\s*[·•.\-]*\s*(\d+)\s*min\s*(.*)$",
         re.IGNORECASE,
     )
-    # Fallback regex if 'min' lost spaces or separator OCR'd weirdly
     km_re_loose = re.compile(
         r"(\d+(?:\.\d+)?)\s*km\D*(\d+)\s*min\s*(.*)$",
         re.IGNORECASE,
     )
 
-    for raw_line in grouped_lines:
-        # Fuse each route line with WinOCR to restore spaces & commas accurately
+    def _winocr_addr_empty_for_prefix(dist_km: float, dur_min: int) -> bool:
+        if not win_lines:
+            return False
+        for wl in win_lines:
+            mw = km_re.match(wl) or km_re_loose.search(wl)
+            if mw:
+                try:
+                    if abs(float(mw.group(1)) - dist_km) < 0.15 and int(mw.group(2)) == dur_min:
+                        return len(re.sub(r"[^A-Za-z]", "", mw.group(3))) == 0
+                except ValueError:
+                    pass
+        return False
+
+    prev_line_cy: Optional[float] = None
+    prev_line_h: float = max(10.0, crop_w * 0.032)
+
+    for line_cy, line_h, raw_line in grouped_lines:
         fused = fuse_text_with_winocr(raw_line, win_lines)
         m = km_re.match(fused) or km_re_loose.search(fused)
         if m:
             dist_km = float(m.group(1))
             dur_min = int(m.group(2))
             addr = m.group(3).strip()
+            # Guard against non-Latin/Devanagari addresses misread as digits by RapidOCR
+            if addr and re.fullmatch(r"[\d\s.,/-]+", addr) and _winocr_addr_empty_for_prefix(dist_km, dur_min):
+                addr = "[Nepali / Non-English Script]"
+            elif not addr and _winocr_addr_empty_for_prefix(dist_km, dur_min):
+                addr = "[Nepali / Non-English Script]"
             route_entries.append((dist_km, dur_min, addr))
         else:
-            # Continuation line for previous route entry
-            if route_entries:
+            # Check for paragraph gap (dropoff without km/min prefix, e.g. same-location trip)
+            # Wrapped lines sit ~0.045*crop_w apart; Pickup->Dropoff gap is ~0.063*crop_w.
+            is_new_paragraph = (
+                prev_line_cy is not None
+                and len(route_entries) == 1
+                and (line_cy - prev_line_cy) > crop_w * 0.055
+            )
+            if is_new_paragraph:
+                route_entries.append((None, None, fused))
+            elif route_entries:
                 prev_d, prev_m, prev_addr = route_entries[-1]
-                joined = f"{prev_addr} {fused}".strip()
-                joined = re.sub(r"\s+", " ", joined)
+                if prev_addr == "[Nepali / Non-English Script]":
+                    joined = prev_addr
+                else:
+                    joined = f"{prev_addr} {fused}".strip()
+                    joined = re.sub(r"\s+", " ", joined)
                 route_entries[-1] = (prev_d, prev_m, joined)
+
+        prev_line_cy = line_cy
+        prev_line_h = line_h
 
     if len(route_entries) >= 1:
         parsed.pickup_km, parsed.pickup_min, parsed.pickup_location = route_entries[0]
@@ -694,7 +762,12 @@ def is_same_parsed_trip(a: ParsedCard, b: ParsedCard) -> bool:
     drop_sim = _loc_similarity(a.dropoff_location, b.dropoff_location)
     pick_sim = _loc_similarity(a.pickup_location, b.pickup_location)
 
-    if drop_sim < 0.78 or pick_sim < 0.75:
+    if (a.pickup_location or b.pickup_location) and pick_sim < 0.75:
+        return False
+    if a.dropoff_location or b.dropoff_location:
+        if drop_sim < 0.78:
+            return False
+    elif pick_sim < 0.85:
         return False
 
     # Check passenger trip count if both numeric
@@ -926,6 +999,7 @@ def extract_trips_from_video(
                                 "body_sig": c.body_sig,
                                 "crop_bgr": c.crop_bgr,
                                 "height": c.height,
+                                "is_light": c.is_light,
                             }
                         )
                 prev_frame_cards = cards
@@ -991,7 +1065,10 @@ def extract_trips_from_video(
     if winocr_ok and filtered_clusters:
         if progress_cb:
             progress_cb(0.52, f"Running Windows OCR on {len(filtered_clusters)} unique card views...")
-        win_results = run_winocr_batch([cl["crop_bgr"] for cl in filtered_clusters])
+        win_results = run_winocr_batch(
+            [cl["crop_bgr"] for cl in filtered_clusters],
+            is_light_flags=[cl.get("is_light", False) for cl in filtered_clusters],
+        )
 
     parsed_clusters: list[tuple[dict, ParsedCard]] = []
     total_cl = max(1, len(filtered_clusters))
@@ -1006,7 +1083,7 @@ def extract_trips_from_video(
         rapid_items = []
 
         if ocr_mode != "winocr_fast" or not winocr_ok:
-            scale = max(1.0, min(3.0, 960.0 / max(1, cw)))
+            scale = max(1.0, min(2.2, 768.0 / max(1, cw)))
             inp = (
                 cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
                 if scale > 1.05
@@ -1031,7 +1108,7 @@ def extract_trips_from_video(
         if ocr_mode == "winocr_fast" and (
             parsed.fare_rs is None or parsed.rating is None or not parsed.pickup_location
         ):
-            scale = max(1.0, min(3.0, 960.0 / max(1, cw)))
+            scale = max(1.0, min(2.2, 768.0 / max(1, cw)))
             inp = (
                 cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
                 if scale > 1.05
@@ -1129,7 +1206,30 @@ def extract_trips_from_video(
     for i, tr in enumerate(trips, start=1):
         tr.trip_id = i
 
-    # Calibrate wall-clock start time
+    # Calibrate wall-clock times per continuous monotonic clock segment
+    # (handles stitched/edited videos where clock jumps backwards or skips minutes)
+    def _to_min(hhmm: str) -> Optional[int]:
+        m = re.match(r"^(\d{2}):(\d{2})$", hhmm or "")
+        return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+    clock_segments: list[tuple[float, float, Optional[datetime]]] = []
+    if clock_timeline:
+        seg_events: list[list[tuple[float, str]]] = [[clock_timeline[0]]]
+        for tc, hc in clock_timeline[1:]:
+            tp, hp = seg_events[-1][-1]
+            mp, mc = _to_min(hp), _to_min(hc)
+            # Continuous if minute stepped +1 (or +0) cleanly
+            if mp is not None and mc is not None and 0 <= (mc - mp) <= 2 and (tc - tp) <= 180.0:
+                seg_events[-1].append((tc, hc))
+            else:
+                seg_events.append([(tc, hc)])
+
+        for s_idx, evs in enumerate(seg_events):
+            t_start_seg = evs[0][0]
+            t_end_seg = seg_events[s_idx + 1][0][0] if s_idx + 1 < len(seg_events) else duration_sec + 1.0
+            cal_seg = calibrate_clock_start(evs)
+            clock_segments.append((t_start_seg, t_end_seg, cal_seg))
+
     cal_dt: Optional[datetime] = None
     if manual_start_hhmmss:
         try:
@@ -1141,7 +1241,27 @@ def extract_trips_from_video(
         except Exception:
             cal_dt = None
     if cal_dt is None:
-        cal_dt = calibrate_clock_start(clock_timeline)
+        # Primary calibrated start (from longest/main segment)
+        cal_dt = next((seg[2] for seg in clock_segments if seg[2] is not None), None)
+        if cal_dt is None:
+            cal_dt = calibrate_clock_start(clock_timeline)
+
+    def _est_wall(t_sec: float, fallback_hhmm: str) -> str:
+        if manual_start_hhmmss and cal_dt is not None:
+            return (cal_dt + timedelta(seconds=t_sec)).strftime("%H:%M:%S")
+        for t0_s, t1_s, seg_cal in clock_segments:
+            if t0_s - 0.5 <= t_sec < t1_s and seg_cal is not None:
+                cand = seg_cal + timedelta(seconds=t_sec)
+                # Sanity check against observed HH:MM (within 1 min)
+                m_cand = cand.hour * 60 + cand.minute
+                m_obs = _to_min(fallback_hhmm)
+                if m_obs is None or abs(m_cand - m_obs) <= 1:
+                    return cand.strftime("%H:%M:%S")
+        return fallback_hhmm or ""
+
+    for tr in trips:
+        tr.est_wall_first = _est_wall(tr.first_seen_sec, tr.clock_first)
+        tr.est_wall_last = _est_wall(tr.last_seen_sec, tr.clock_last)
 
     cal_str = cal_dt.strftime("%H:%M:%S") if cal_dt else None
 

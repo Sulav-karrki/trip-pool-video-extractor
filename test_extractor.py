@@ -13,8 +13,11 @@ from extractor import (
     ParsedCard,
     TrackedTrip,
     calibrate_clock_start,
+    detect_cards_in_frame,
+    detect_is_light_theme,
     fuse_text_with_winocr,
     is_same_parsed_trip,
+    is_trip_pool_screen,
     parse_card_ocr,
     parse_clock_text,
 )
@@ -148,3 +151,51 @@ def test_excel_export_creates_all_sheets():
     wb = load_workbook(io.BytesIO(xlsx))
     assert set(wb.sheetnames) == {"Trips", "Summary & Analytics", "Raw OCR Audit"}
     assert wb["Trips"].max_row == 2
+
+
+def test_light_theme_detection_and_card_segmentation():
+    # Synthetic Light Mode frame (384x848): white bg (~254), light-gray card (~236), dark text (~20)
+    frame = np.full((848, 384, 3), 254, dtype=np.uint8)
+    frame[198:325, 16:368] = 236
+    # Simulated dark text lines inside upper & lower halves of card
+    frame[220:236, 30:120] = 20
+    frame[265:278, 30:280] = 20
+    frame[295:308, 30:300] = 20
+
+    assert detect_is_light_theme(frame) is True
+    assert is_trip_pool_screen(frame) is True
+    cards = detect_cards_in_frame(frame)
+    assert len(cards) == 1
+    assert cards[0].is_light is True
+    assert 195 <= cards[0].y1 <= 200
+    assert 322 <= cards[0].y2 <= 327
+
+
+def test_parse_card_ocr_no_km_dropoff_and_devanagari_guard():
+    # Same-street dropoff without km/min prefix separated by paragraph gap
+    items_same = [
+        ([[20, 30], [100, 30], [100, 52], [20, 52]], "Rs. 44", 0.99),
+        ([[240, 28], [320, 28], [320, 44], [240, 44]], "Passenger", 0.99),
+        ([[240, 46], [320, 46], [320, 62], [240, 62]], "★5.00·6", 0.93),
+        ([[20, 83], [260, 83], [260, 98], [20, 98]], "2.0km·6minMaharajgunjSadak,1", 0.97),
+        ([[20, 108], [180, 108], [180, 123], [20, 123]], "MaharajgunjSadak,1", 0.97),
+    ]
+    win_same = ["Rs. 44", "Passenger", "2.0km • 6 min Maharajgunj Sadak, 1", "Maharajgunj Sadak, 1"]
+    p_same = parse_card_ocr(items_same, win_same, crop_w=384, crop_h=135, is_new=True, is_surge=False)
+    assert p_same.pickup_location == "Maharajgunj Sadak, 1"
+    assert p_same.dropoff_location == "Maharajgunj Sadak, 1"
+    assert p_same.dropoff_km is None
+    assert is_same_parsed_trip(p_same, p_same) is True
+
+    # Devanagari pickup read as digits '65' by RapidOCR while WinOCR has empty address
+    items_dev = [
+        ([[20, 30], [100, 30], [100, 52], [20, 52]], "Rs. 176", 0.99),
+        ([[240, 28], [320, 28], [320, 44], [240, 44]], "Passenger", 0.99),
+        ([[240, 46], [320, 46], [320, 62], [240, 62]], "★4.96·24", 0.93),
+        ([[20, 74], [180, 74], [180, 88], [20, 88]], "1.9km·9min65", 0.91),
+        ([[20, 100], [320, 100], [320, 114], [20, 114]], "8.6km·28minBagmati,Lalitpur,Ward4", 0.97),
+    ]
+    win_dev = ["Rs. 176", "Passenger", "1.9km • 9 min", "8.6km • 28 min Bagmati, Lalitpur, Ward 4"]
+    p_dev = parse_card_ocr(items_dev, win_dev, crop_w=384, crop_h=130, is_new=True, is_surge=False)
+    assert p_dev.pickup_location == "[Nepali / Non-English Script]"
+    assert p_dev.dropoff_location == "Bagmati, Lalitpur, Ward 4"
